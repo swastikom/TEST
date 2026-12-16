@@ -1,0 +1,237 @@
+import csv
+import os
+import re
+import ssl
+import time
+import urllib.parse
+import urllib.request
+from bs4 import BeautifulSoup
+
+BASE_URL = "https://coal.gov.in"
+PAGE_URL_TEMPLATE = "https://coal.gov.in/whats-new?page={page}"
+PDF_DIR = "pdfs"
+CSV_FILE = "coal_whats_new.csv"
+
+# Set to an integer (e.g., 5) to scrape only the first N pages, or None for ALL pages
+MAX_PAGES = None
+DELAY_SECONDS = 0.4  # Polite pause between requests so the server doesn't drop connections
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/128.0.0.0 Safari/537.36"
+    )
+}
+
+SSL_CTX = ssl._create_unverified_context()
+
+PDF_RE = re.compile(r"\.pdf(?:\?|$)", re.I)
+DATE_RE = re.compile(r"\b\d{2}[./-]\d{2}[./-]\d{4}\b")
+SIZE_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:KB|MB|GB|Bytes)\b", re.I)
+IGNORE_TOKENS = {"PDF", "VIEW", "DOWNLOAD", "NEW"}
+
+
+def fetch_bytes(url: str, retries: int = 3) -> bytes:
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, context=SSL_CTX, timeout=30) as resp:
+                return resp.read()
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(1.5 * attempt)
+    raise last_err
+
+
+def encode_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((
+        parsed.scheme,
+        parsed.netloc,
+        urllib.parse.quote(urllib.parse.unquote(parsed.path)),
+        parsed.query,
+        parsed.fragment,
+    ))
+
+
+def unique_filename(url: str, fallback_idx: int, used_names: set) -> str:
+    path = urllib.parse.urlparse(url).path
+    name = os.path.basename(urllib.parse.unquote(path))
+    if not name.lower().endswith(".pdf"):
+        name = f"document_{fallback_idx}.pdf"
+    name = re.sub(r'[<>:"/\\|?*]', "_", name)
+
+    stem, ext = os.path.splitext(name)
+    candidate = name
+    counter = 2
+    while candidate.lower() in used_names:
+        candidate = f"{stem}_{counter}{ext}"
+        counter += 1
+
+    used_names.add(candidate.lower())
+    return candidate
+
+
+def get_last_page(soup: BeautifulSoup):
+    """Read the highest ?page=N value from the 'Last' pagination link, if present."""
+    for a in soup.find_all("a", href=re.compile(r"[?&]page=\d+", re.I)):
+        if "last" in a.get_text(" ", strip=True).lower():
+            m = re.search(r"[?&]page=(\d+)", a["href"], re.I)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def find_row_container(link):
+    """Climb up from the VIEW link to the highest container holding only this 1 PDF link."""
+    row = link
+    for parent in link.parents:
+        if parent.name in ("body", "html", "[document]", "main", "header", "nav", "footer"):
+            break
+        if len(parent.find_all("a", href=PDF_RE)) > 1:
+            break
+        if parent.find("input"):
+            break
+        row = parent
+    return row
+
+
+def parse_rows(soup: BeautifulSoup, seen_urls: set) -> list:
+    rows = []
+
+    for link in soup.find_all("a", href=PDF_RE):
+        if link.find_parent(["header", "nav", "footer"]):
+            continue
+
+        pdf_url = urllib.parse.urljoin(BASE_URL, link["href"].strip())
+        if pdf_url in seen_urls:
+            continue
+
+        row = find_row_container(link)
+        tokens = [re.sub(r"\s+", " ", t).strip() for t in row.stripped_strings]
+        tokens = [t for t in tokens if t]
+
+        date_val = ""
+        size_val = ""
+        title_parts = []
+
+        for token in tokens:
+            if not date_val and DATE_RE.fullmatch(token):
+                date_val = token
+                continue
+            if not size_val and re.fullmatch(r"(?:PDF\s*)?\d+(?:\.\d+)?\s*(?:KB|MB|GB|Bytes)", token, re.I):
+                m = SIZE_RE.search(token)
+                size_val = m.group(0) if m else token
+                continue
+            if token.upper() in IGNORE_TOKENS:
+                continue
+            title_parts.append(token)
+
+        joined = " ".join(title_parts)
+        if not date_val:
+            m = DATE_RE.search(joined)
+            if m:
+                date_val = m.group(0)
+                joined = joined.replace(date_val, "")
+        if not size_val:
+            m = SIZE_RE.search(joined)
+            if m:
+                size_val = m.group(0)
+                joined = joined.replace(size_val, "")
+
+        title_val = re.sub(r"\s+", " ", joined).strip(" -|")
+
+        if not (date_val or size_val) or not title_val:
+            continue
+
+        seen_urls.add(pdf_url)
+        rows.append({
+            "TITLE": title_val,
+            "PUBLISHED DATE": date_val,
+            "TYPE/SIZE": f"PDF {size_val}".strip(),
+            "PDF URL": pdf_url,
+        })
+
+    return rows
+
+
+def main():
+    os.makedirs(PDF_DIR, exist_ok=True)
+
+    seen_urls = set()
+    used_names = set()
+    total_rows = 0
+    last_page = None
+    page = 0
+
+    fieldnames = ["PAGE", "TITLE", "PUBLISHED DATE", "TYPE/SIZE", "PDF URL", "LOCAL PDF"]
+
+    with open(CSV_FILE, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+
+        while True:
+            if MAX_PAGES is not None and page >= MAX_PAGES:
+                print(f"\nReached MAX_PAGES limit ({MAX_PAGES}). Stopping.")
+                break
+            if last_page is not None and page > last_page:
+                break
+
+            url = PAGE_URL_TEMPLATE.format(page=page)
+            page_label = f"{page + 1}/{last_page + 1}" if last_page is not None else f"{page + 1}"
+            print(f"\n=== Fetching page {page_label}: {url} ===")
+
+            try:
+                html = fetch_bytes(url).decode("utf-8", errors="ignore")
+            except Exception as e:
+                print(f"Failed to fetch page {page}: {e}")
+                break
+
+            soup = BeautifulSoup(html, "html.parser")
+
+            if last_page is None:
+                last_page = get_last_page(soup)
+                if last_page is not None:
+                    print(f"Detected {last_page + 1} total pages (page=0 to page={last_page}).")
+
+            rows = parse_rows(soup, seen_urls)
+            if not rows:
+                print("No new rows found on this page. Reached the end.")
+                break
+
+            for row in rows:
+                total_rows += 1
+                pdf_url = row["PDF URL"]
+                filename = unique_filename(pdf_url, total_rows, used_names)
+                local_path = os.path.join(PDF_DIR, filename)
+
+                row["PAGE"] = page + 1
+                row["LOCAL PDF"] = local_path
+
+                if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+                    print(f"  [#{total_rows}] Exists, skipping download: {filename}")
+                else:
+                    print(f"  [#{total_rows}] {row['PUBLISHED DATE']} | {row['TYPE/SIZE']} | {row['TITLE'][:55]}")
+                    try:
+                        pdf_data = fetch_bytes(encode_url(pdf_url))
+                        with open(local_path, "wb") as pdf_file:
+                            pdf_file.write(pdf_data)
+                        time.sleep(DELAY_SECONDS)
+                    except Exception as e:
+                        print(f"     -> Download failed: {e}")
+                        row["LOCAL PDF"] = "DOWNLOAD_FAILED"
+
+                writer.writerow(row)
+
+            f.flush()
+            page += 1
+            time.sleep(DELAY_SECONDS)
+
+    print(f"\nDone! Scraped {total_rows} rows across {page} pages into '{CSV_FILE}' and '{PDF_DIR}/'.")
+
+
+if __name__ == "__main__":
+    main()
